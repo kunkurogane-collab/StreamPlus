@@ -9,72 +9,46 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Ekstrak Fondasi v1.2.1 & Suntikkan Pembaruan v2.1.0
+      - name: Ekstrak ZIP jika ada & Fix StreamApp.kt
         run: |
-          mkdir -p _extracted
-          unzip -o "*.zip" -d _extracted
-          SUBDIR=$(find _extracted -mindepth 1 -maxdepth 1 -type d | head -n 1)
-          if [ -n "$SUBDIR" ] && [ -f "$SUBDIR/gradlew" ]; then
-            cp -rf "$SUBDIR"/* .
-          else
-            cp -rf _extracted/* .
+          if ls *.zip 1> /dev/null 2>&1; then
+            unzip -o "*.zip" -d _ext
+            SUB=$(find _ext -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            if [ -n "$SUB" ] && [ -f "$SUB/gradlew" ]; then cp -rf "$SUB"/* .; else cp -rf _ext/* .; fi
+            rm -rf _ext
           fi
-          rm -rf _extracted
-
-          mkdir -p app/src/main/java/com/streamplus/app
-
           cat << 'EOF' > app/src/main/java/com/streamplus/app/StreamApp.kt
           package com.streamplus.app
-
           import android.app.Application
           import android.content.Context
-          import android.util.Log
           import com.yausername.youtubedl_android.YoutubeDL
-          import kotlinx.coroutines.CoroutineScope
-          import kotlinx.coroutines.Dispatchers
-          import kotlinx.coroutines.SupervisorJob
-          import kotlinx.coroutines.delay
-          import kotlinx.coroutines.launch
-
+          import kotlinx.coroutines.*
           class StreamApp : Application() {
               companion object {
-                  @Volatile
-                  var isEngineReady: Boolean = false
-                      private set
-
-                  @Volatile
-                  var initErrorMessage: String? = null
-                      private set
+                  @Volatile var isEngineReady = false
+                  @Volatile var initErrorMessage: String? = null
               }
-
-              private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
               override fun onCreate() {
                   super.onCreate()
-                  appScope.launch {
-                      var attempt = 0
-                      while (attempt < 3 && !isEngineReady) {
-                          attempt++
+                  CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                      for (i in 1..3) {
                           try {
                               YoutubeDL.getInstance().init(this@StreamApp)
                               isEngineReady = true
                               initErrorMessage = null
                               runCatching {
-                                  val prefs = getSharedPreferences("streamplus_prefs", Context.MODE_PRIVATE)
-                                  val lastUpdate = prefs.getLong("last_ytdlp_update", 0L)
-                                  if (System.currentTimeMillis() - lastUpdate >= 86_400_000L) {
+                                  val p = getSharedPreferences("streamplus_prefs", Context.MODE_PRIVATE)
+                                  if (System.currentTimeMillis() - p.getLong("last_ytdlp_update", 0L) >= 86400000L) {
                                       YoutubeDL.getInstance().updateYoutubeDL(this@StreamApp, YoutubeDL.UpdateChannel.STABLE)
-                                      prefs.edit().putLong("last_ytdlp_update", System.currentTimeMillis()).apply()
+                                      p.edit().putLong("last_ytdlp_update", System.currentTimeMillis()).apply()
                                   }
                               }
-                              return@launch
+                              break
                           } catch (e: Exception) {
                               initErrorMessage = e.message
-                              Log.e("StreamPlus", "Init percobaan $attempt gagal: ${e.message}", e)
-                              delay(1500L * attempt)
+                              delay(1500L * i)
                           }
                       }
                   }
@@ -82,346 +56,23 @@ jobs:
           }
           EOF
 
-          cat << 'EOF' > app/src/main/java/com/streamplus/app/PlaybackService.kt
-          package com.streamplus.app
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
 
-          import androidx.annotation.OptIn
-          import androidx.media3.common.AudioAttributes
-          import androidx.media3.common.C
-          import androidx.media3.common.PlaybackException
-          import androidx.media3.common.Player
-          import androidx.media3.common.util.UnstableApi
-          import androidx.media3.exoplayer.DefaultLoadControl
-          import androidx.media3.exoplayer.ExoPlayer
-          import androidx.media3.session.MediaSession
-          import androidx.media3.session.MediaSessionService
+      - name: Build Debug APK
+        run: chmod +x gradlew && ./gradlew assembleDebug --no-daemon
 
-          class PlaybackService : MediaSessionService() {
-              private var mediaSession: MediaSession? = null
+      - name: Package Source ZIP
+        run: zip -r StreamPlus-v2.1.0-Source.zip app build.gradle.kts settings.gradle.kts gradle.properties gradle gradlew gradlew.bat .github
 
-              @OptIn(UnstableApi::class)
-              override fun onCreate() {
-                  super.onCreate()
-                  val loadControl = DefaultLoadControl.Builder()
-                      .setBufferDurationsMs(15_000, 60_000, 2_500, 5_000)
-                      .setPrioritizeTimeOverSizeThresholds(true)
-                      .build()
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StreamPlus-v2.1.0-Stable-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
 
-                  val audioAttributes = AudioAttributes.Builder()
-                      .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-                      .setUsage(C.USAGE_MEDIA)
-                      .build()
-
-                  val player = ExoPlayer.Builder(this)
-                      .setLoadControl(loadControl)
-                      .setAudioAttributes(audioAttributes, true)
-                      .setHandleAudioBecomingNoisy(true)
-                      .setWakeMode(C.WAKE_MODE_NETWORK)
-                      .build()
-
-                  player.addListener(object : Player.Listener {
-                      override fun onPlayerError(error: PlaybackException) {
-                          if (player.mediaItemCount > 0) {
-                              player.prepare()
-                              player.play()
-                          }
-                      }
-                  })
-
-                  mediaSession = MediaSession.Builder(this, player).build()
-              }
-
-              override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
-
-              override fun onDestroy() {
-                  mediaSession?.run {
-                      player.release()
-                      release()
-                      mediaSession = null
-                  }
-                  super.onDestroy()
-              }
-          }
-          EOF
-
-          cat << 'EOF' > app/src/main/java/com/streamplus/app/Engine.kt
-          package com.streamplus.app
-
-          import com.yausername.youtubedl_android.YoutubeDL
-          import com.yausername.youtubedl_android.YoutubeDLRequest
-          import kotlinx.coroutines.Dispatchers
-          import kotlinx.coroutines.sync.Mutex
-          import kotlinx.coroutines.sync.withLock
-          import kotlinx.coroutines.withContext
-          import org.json.JSONArray
-          import org.json.JSONObject
-          import java.net.HttpURLConnection
-          import java.net.URL
-          import java.net.URLEncoder
-          import java.util.concurrent.ConcurrentHashMap
-
-          data class TrackItem(
-              val id: String,
-              val title: String,
-              val artist: String,
-              val durationSec: Int,
-              val viewCount: Long,
-              val uploadTimestamp: Long,
-              val artworkUrl: String
-          )
-
-          data class LyricLine(
-              val timeMs: Long,
-              val text: String
-          )
-
-          object Engine {
-              private data class CachedStream(val url: String, val expiresAt: Long)
-              private val streamCache = ConcurrentHashMap<String, CachedStream>()
-              private val ytDlpMutex = Mutex()
-              private const val CACHE_TTL_MS = 12_600_000L
-
-              fun invalidateStreamCache(videoId: String) {
-                  streamCache.remove(videoId)
-              }
-
-              suspend fun searchTracks(query: String): List<TrackItem> = withContext(Dispatchers.IO) {
-                  if (query.isBlank()) return@withContext emptyList()
-                  if (!StreamApp.isEngineReady) {
-                      throw IllegalStateException("Engine sedang disiapkan, tunggu beberapa detik...")
-                  }
-
-                  ytDlpMutex.withLock {
-                      val request = YoutubeDLRequest("ytsearch15:$query").apply {
-                          addOption("--dump-json")
-                          addOption("--flat-playlist")
-                          addOption("--no-warnings")
-                          addOption("--ignore-errors")
-                      }
-                      val response = YoutubeDL.getInstance().execute(request)
-                      val results = mutableListOf<TrackItem>()
-
-                      response.out.lines().filter { it.isNotBlank() }.forEach { line ->
-                          runCatching {
-                              val json = JSONObject(line)
-                              val id = json.optString("id")
-                              if (id.isNotEmpty()) {
-                                  results.add(
-                                      TrackItem(
-                                          id = id,
-                                          title = json.optString("title", "Tanpa Judul"),
-                                          artist = json.optString("uploader", json.optString("channel", "YouTube")),
-                                          durationSec = json.optInt("duration", 0),
-                                          viewCount = json.optLong("view_count", 0L),
-                                          uploadTimestamp = json.optLong("timestamp", 0L),
-                                          artworkUrl = "https://i.ytimg.com/vi/$id/hqdefault.jpg"
-                                      )
-                                  )
-                              }
-                          }
-                      }
-                      results
-                  }
-              }
-
-              suspend fun resolveAudioStreamUrl(videoId: String, forceRefresh: Boolean = false): String =
-                  withContext(Dispatchers.IO) {
-                      if (!forceRefresh) {
-                          val cached = streamCache[videoId]
-                          if (cached != null && System.currentTimeMillis() < cached.expiresAt) {
-                              return@withContext cached.url
-                          }
-                      }
-                      if (!StreamApp.isEngineReady) {
-                          throw IllegalStateException("Engine audio belum siap, tunggu sebentar...")
-                      }
-
-                      ytDlpMutex.withLock {
-                          if (!forceRefresh) {
-                              val cached = streamCache[videoId]
-                              if (cached != null && System.currentTimeMillis() < cached.expiresAt) {
-                                  return@withContext cached.url
-                              }
-                          }
-                          val request = YoutubeDLRequest("https://www.youtube.com/watch?v=$videoId").apply {
-                              addOption("-f", "bestaudio[ext=m4a]/bestaudio[acodec!=none]/bestaudio")
-                              addOption("--get-url")
-                              addOption("--no-playlist")
-                              addOption("--no-warnings")
-                          }
-                          val response = YoutubeDL.getInstance().execute(request)
-                          val directUrl = response.out.lines().firstOrNull { it.startsWith("http") }
-                              ?: throw IllegalStateException("URL audio tidak ditemukan")
-
-                          streamCache[videoId] = CachedStream(directUrl, System.currentTimeMillis() + CACHE_TTL_MS)
-                          directUrl
-                      }
-                  }
-
-              suspend fun fetchLyrics(rawTitle: String): List<LyricLine> = withContext(Dispatchers.IO) {
-                  val cleaned = rawTitle
-                      .replace(Regex("\\(official.*?\\)|\\[official.*?\\]|\\(lyrics.*?\\)|\\[lyrics.*?\\]|official video|official music video", RegexOption.IGNORE_CASE), "")
-                      .replace(Regex("\\s+"), " ")
-                      .trim()
-                  val encoded = URLEncoder.encode(cleaned, "UTF-8")
-                  runCatching {
-                      val conn = (URL("https://lrclib.net/api/search?q=$encoded").openConnection() as HttpURLConnection).apply {
-                          connectTimeout = 8000
-                          readTimeout = 8000
-                      }
-                      val arr = JSONArray(conn.inputStream.bufferedReader().use { it.readText() })
-                      if (arr.length() == 0) return@runCatching emptyList<LyricLine>()
-                      var syncedLrc = ""
-                      for (i in 0 until arr.length()) {
-                          val lrc = arr.getJSONObject(i).optString("syncedLyrics", "")
-                          if (lrc.isNotBlank()) { syncedLrc = lrc; break }
-                      }
-                      if (syncedLrc.isNotBlank()) {
-                          val regex = Regex("\\[(\\d{2}):(\\d{2})\\.(\\d{2,3})\\]")
-                          syncedLrc.lines().mapNotNull { line ->
-                              val m = regex.find(line) ?: return@mapNotNull null
-                              val min = m.groupValues[1].toLongOrNull() ?: 0L
-                              val sec = m.groupValues[2].toLongOrNull() ?: 0L
-                              val ms = m.groupValues[3].padEnd(3, '0').toLongOrNull() ?: 0L
-                              val txt = line.replace(regex, "").trim()
-                              if (txt.isEmpty()) null else LyricLine(min * 60_000L + sec * 1000L + ms, txt)
-                          }
-                      } else {
-                          arr.getJSONObject(0).optString("plainLyrics", "").lines().filter { it.isNotBlank() }.map { LyricLine(0L, it) }
-                      }
-                  }.getOrDefault(emptyList())
-              }
-          }
-          EOF
-
-          cat << 'EOF' > app/src/main/java/com/streamplus/app/MainActivity.kt
-          package com.streamplus.app
-
-          import android.content.ComponentName
-          import android.content.Context
-          import android.net.Uri
-          import android.os.Bundle
-          import androidx.activity.ComponentActivity
-          import androidx.activity.compose.setContent
-          import androidx.compose.foundation.background
-          import androidx.compose.foundation.clickable
-          import androidx.compose.foundation.horizontalScroll
-          import androidx.compose.foundation.layout.*
-          import androidx.compose.foundation.lazy.LazyColumn
-          import androidx.compose.foundation.lazy.itemsIndexed
-          import androidx.compose.foundation.rememberScrollState
-          import androidx.compose.foundation.shape.CircleShape
-          import androidx.compose.foundation.shape.RoundedCornerShape
-          import androidx.compose.material.icons.Icons
-          import androidx.compose.material.icons.rounded.Favorite
-          import androidx.compose.material.icons.rounded.FavoriteBorder
-          import androidx.compose.material.icons.rounded.PlayArrow
-          import androidx.compose.material3.*
-          import androidx.compose.runtime.*
-          import androidx.compose.ui.Alignment
-          import androidx.compose.ui.Modifier
-          import androidx.compose.ui.draw.clip
-          import androidx.compose.ui.graphics.Color
-          import androidx.compose.ui.layout.ContentScale
-          import androidx.compose.ui.platform.LocalContext
-          import androidx.compose.ui.text.font.FontWeight
-          import androidx.compose.ui.text.style.TextOverflow
-          import androidx.compose.ui.unit.dp
-          import androidx.compose.ui.unit.sp
-          import androidx.media3.common.MediaItem
-          import androidx.media3.common.MediaMetadata
-          import androidx.media3.common.PlaybackException
-          import androidx.media3.common.PlaybackParameters
-          import androidx.media3.common.Player
-          import androidx.media3.session.MediaController
-          import androidx.media3.session.SessionToken
-          import coil.compose.AsyncImage
-          import com.google.common.util.concurrent.MoreExecutors
-          import kotlinx.coroutines.delay
-          import kotlinx.coroutines.launch
-          import org.json.JSONArray
-          import org.json.JSONObject
-
-          val IosRed = Color(0xFFFA2D48)
-          val IosDarkBg = Color(0xFF0B0B0F)
-          val IosCardBg = Color(0xFF16161E)
-
-          class MainActivity : ComponentActivity() {
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  setContent {
-                      MaterialTheme(
-                          colorScheme = darkColorScheme(
-                              primary = IosRed,
-                              background = IosDarkBg,
-                              surface = IosCardBg,
-                              onBackground = Color.White,
-                              onSurface = Color.White
-                          )
-                      ) {
-                          StreamPlusAppScreen()
-                      }
-                  }
-              }
-          }
-
-          @OptIn(ExperimentalMaterial3Api::class)
-          @Composable
-          fun StreamPlusAppScreen() {
-              val context = LocalContext.current
-              val scope = rememberCoroutineScope()
-
-              var controller by remember { mutableStateOf<MediaController?>(null) }
-              var engineReady by remember { mutableStateOf(StreamApp.isEngineReady) }
-              var searchQuery by remember { mutableStateOf("") }
-              var isSearching by remember { mutableStateOf(false) }
-              var statusMessage by remember { mutableStateOf("Siap memutar lagu penuh") }
-
-              var activeTab by remember { mutableStateOf("explore") }
-              var rawTracks by remember { mutableStateOf<List<TrackItem>>(emptyList()) }
-              var favoriteTracks by remember { mutableStateOf(loadFavorites(context)) }
-              var activeQueue by remember { mutableStateOf<List<TrackItem>>(emptyList()) }
-              var currentIndex by remember { mutableIntStateOf(-1) }
-
-              var sortOption by remember { mutableStateOf("relevance") }
-              var durationFilter by remember { mutableStateOf("all") }
-              var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
-
-              var currentTrack by remember { mutableStateOf<TrackItem?>(null) }
-              var isPlaying by remember { mutableStateOf(false) }
-              var currentPosMs by remember { mutableLongStateOf(0L) }
-              var durationMs by remember { mutableLongStateOf(0L) }
-
-              var showLyricsSheet by remember { mutableStateOf(false) }
-              var lyricsList by remember { mutableStateOf<List<LyricLine>>(emptyList()) }
-
-              LaunchedEffect(Unit) {
-                  while (!engineReady) {
-                      engineReady = StreamApp.isEngineReady
-                      if (!engineReady && StreamApp.initErrorMessage != null) {
-                          statusMessage = "Menyiapkan engine: ${StreamApp.initErrorMessage}"
-                      }
-                      delay(600)
-                  }
-              }
-
-              DisposableEffect(Unit) {
-                  val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
-                  val future = MediaController.Builder(context, token).buildAsync()
-                  future.addListener({
-                      runCatching {
-                          val mc = future.get()
-                          controller = mc
-                          mc.addListener(object : Player.Listener {
-                              override fun onIsPlayingChanged(playing: Boolean) {
-                                  isPlaying = playing
-                              }
-
-                              override fun onPlaybackStateChanged(playbackState: Int) {
-                                  if (playbackState == Player.STATE_ENDED && activeQueue.isNotEmpty()) {
-                                      val nextIdx = (currentIndex + 1) % activeQueue.size
-                                      val nextTrack = activeQueue[nextIdx]
-                                      scope.launch {
-                                          currentIndex = nextIdx
-                                          currentTrack = nextTrack
-                                
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StreamPlus-v2.1.0-Stable-Source-ZIP
+          path: StreamPlus-v2.1.0-Source.zip
