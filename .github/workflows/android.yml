@@ -63,16 +63,10 @@ jobs:
 
       - name: Build Debug APK
         run: chmod +x gradlew && ./gradlew assembleDebug --no-daemon
-
-      - name: Package Source ZIP
-        run: zip -r StreamPlus-v2.1.0-Source.zip app build.gradle.kts settings.gradle.kts gradle.properties gradle gradlew gradlew.bat .github
-
+        
       - uses: actions/upload-artifact@v4
         with:
           name: StreamPlus-v2.1.0-Stable-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: StreamPlus-v2.1.0-Stable-Source-ZIP
-          path: StreamPlus-v2.1.0-Source.zip
+      
